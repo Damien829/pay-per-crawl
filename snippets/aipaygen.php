@@ -30,6 +30,19 @@ if ( ! function_exists( 'apg_out' ) ) {
 		http_response_code( $code );
 	}
 }
+/** What the site has already set for a response header (several lines of one field join with ", "); a test replaces it. */
+if ( ! function_exists( 'apg_sent_header' ) ) {
+	function apg_sent_header( $name ) {
+		$v = array();
+		foreach ( headers_list() as $h ) {
+			$p = strpos( $h, ':' );
+			if ( false !== $p && 0 === strcasecmp( substr( $h, 0, $p ), $name ) ) {
+				$v[] = trim( substr( $h, $p + 1 ) );
+			}
+		}
+		return implode( ', ', $v );
+	}
+}
 
 function apg_route() {
 	$r = defined( 'AIPAYGEN_ROUTE' ) ? (string) AIPAYGEN_ROUTE : ( getenv( 'AIPAYGEN_ROUTE' ) ? (string) getenv( 'AIPAYGEN_ROUTE' ) : APG_ROUTE_DEFAULT );
@@ -279,6 +292,161 @@ function apg_terms_link( $q ) {
 	return preg_match( '#^https:[^\s<>"]+\z#', $terms ) ? '<' . $terms . '>; rel="ai-terms"' : '';
 }
 
+/**
+ * The site's Content-Usage as an RFC 9651 Dictionary: a list of array( key, is_list, params, preference, text ), a
+ * repeated key taking its last value; null when it doesn't parse. (Display Strings with percent-escapes above 7F count
+ * as not parsing.) The same rules as the gateway's mergeContentUsage (src/aisignals.ts).
+ */
+function apg_usage_dict( $s ) {
+	if ( ! is_string( $s ) || strlen( $s ) > 4096 || preg_match( '/[^\t -~]/', $s ) ) {
+		return null;
+	}
+	$s    = trim( $s, ' ' );
+	$n    = strlen( $s );
+	$i    = 0;
+	$out  = array();
+	$key  = '/\G[a-z*][a-z0-9_.*-]*/';
+	$item = '/\G(?:-?(?:[0-9]{1,12}\.[0-9]{1,3}|[0-9]{1,15})|"(?:[^"\x5c\t]|\x5c["\x5c])*"|[A-Za-z*][!#$%&\x27*+.^_\x60|~0-9A-Za-z:\/-]*|:[A-Za-z0-9+\/]*={0,2}:|\?[01]|@-?[0-9]{1,15}|%"(?:[^"%\t]|%[0-7][0-9a-f])*")/';
+	$at   = function ( $re ) use ( &$i, $s ) {
+		if ( ! preg_match( $re, $s, $m, 0, $i ) ) {
+			return null;
+		}
+		$i += strlen( $m[0] );
+		return $m[0];
+	};
+	$params = function () use ( &$i, $s, $n, $at, $key, $item ) {
+		while ( $i < $n && ';' === $s[ $i ] ) {
+			$i++;
+			while ( $i < $n && ' ' === $s[ $i ] ) {
+				$i++;
+			}
+			if ( null === $at( $key ) ) {
+				return false;
+			}
+			if ( $i < $n && '=' === $s[ $i ] ) {
+				$i++;
+				if ( null === $at( $item ) ) {
+					return false;
+				}
+			}
+		}
+		return true;
+	};
+	if ( '' === $s ) {
+		return $out;
+	}
+	while ( true ) {
+		$start = $i;
+		$k     = $at( $key );
+		if ( null === $k ) {
+			return null;
+		}
+		$list = false;
+		$it   = null;
+		$pat  = $i;
+		if ( $i < $n && '=' === $s[ $i ] ) {
+			$i++;
+			if ( $i < $n && '(' === $s[ $i ] ) {
+				$list = true;
+				$i++;
+				while ( true ) {
+					while ( $i < $n && ' ' === $s[ $i ] ) {
+						$i++;
+					}
+					if ( $i < $n && ')' === $s[ $i ] ) {
+						$i++;
+						break;
+					}
+					if ( null === $at( $item ) || ! $params() ) {
+						return null;
+					}
+					if ( $i >= $n || ( ' ' !== $s[ $i ] && ')' !== $s[ $i ] ) ) {
+						return null;
+					}
+				}
+			} else {
+				$it = $at( $item );
+				if ( null === $it ) {
+					return null;
+				}
+			}
+			$pat = $i;
+		}
+		if ( ! $params() ) {
+			return null;
+		}
+		$m = array( $k, $list, $list ? '' : substr( $s, $pat, $i - $pat ), ( 'y' === $it || 'n' === $it ) ? $it : null, substr( $s, $start, $i - $start ) );
+		$found = false;
+		foreach ( $out as $j => $x ) {
+			if ( $x[0] === $k ) {
+				$out[ $j ] = $m;
+				$found     = true;
+				break;
+			}
+		}
+		if ( ! $found ) {
+			$out[] = $m;
+		}
+		while ( $i < $n && ( ' ' === $s[ $i ] || "\t" === $s[ $i ] ) ) {
+			$i++;
+		}
+		if ( $i >= $n ) {
+			return $out;
+		}
+		if ( ',' !== $s[ $i ] ) {
+			return null;
+		}
+		$i++;
+		while ( $i < $n && ( ' ' === $s[ $i ] || "\t" === $s[ $i ] ) ) {
+			$i++;
+		}
+		if ( $i >= $n ) {
+			return null;
+		}
+	}
+}
+
+/**
+ * The site's own Content-Usage combined with ours, as IETF aipref combines preferences (vocab 5.1) and as the gateway does:
+ * n in either is n, else y in either is y; a repeated key takes its last value; only the Tokens y and n count; a value that
+ * doesn't parse states nothing (ours is sent alone); the site's other members are kept once each.
+ */
+function apg_merge_usage( $own, $ours ) {
+	if ( ! is_string( $own ) || '' === trim( $own ) ) {
+		return $ours;
+	}
+	$site = apg_usage_dict( $own );
+	if ( null === $site ) {
+		return $ours;
+	}
+	$mine = array();
+	foreach ( explode( ',', $ours ) as $p ) {
+		$kv = explode( '=', trim( $p ) );
+		$mine[ $kv[0] ] = isset( $kv[1] ) ? $kv[1] : null;
+	}
+	$cats = array( 'train-ai', 'ai-use', 'search' );
+	$seen = array();
+	foreach ( $site as $m ) {
+		$seen[ $m[0] ] = $m;
+	}
+	$result = function ( $k ) use ( $seen, $mine ) {
+		$a = isset( $seen[ $k ] ) ? $seen[ $k ][3] : null;
+		$b = isset( $mine[ $k ] ) ? $mine[ $k ] : null;
+		return ( 'n' === $a || 'n' === $b ) ? 'n' : ( ( 'y' === $a || 'y' === $b ) ? 'y' : null );
+	};
+	$out = array();
+	foreach ( $site as $m ) {
+		$r     = in_array( $m[0], $cats, true ) ? $result( $m[0] ) : null;
+		$out[] = $r ? $m[0] . '=' . $r . $m[2] : $m[4];
+	}
+	foreach ( $cats as $c ) {
+		if ( ! isset( $seen[ $c ] ) && $result( $c ) ) {
+			$out[] = $c . '=' . $result( $c );
+		}
+	}
+	return implode( ', ', $out );
+}
+
 /** The terms' headers on a page served to an AI crawler: Link rel="ai-terms" and the IETF aipref Content-Usage. */
 function apg_sign_page( $q ) {
 	if ( ! is_array( $q ) ) {
@@ -289,7 +457,8 @@ function apg_sign_page( $q ) {
 		apg_out( 'link: ' . $link, false );
 	}
 	if ( isset( $q['content_usage'] ) && is_string( $q['content_usage'] ) && preg_match( '/^[a-z-]+=[yn](, [a-z-]+=[yn]){0,5}\z/', $q['content_usage'] ) ) {
-		apg_out( 'content-usage: ' . $q['content_usage'] );
+		// Combined with the site's own, if it set one before this file ran (a header the site sets later replaces ours).
+		apg_out( 'content-usage: ' . apg_merge_usage( apg_sent_header( 'content-usage' ), $q['content_usage'] ) );
 	}
 }
 

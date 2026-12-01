@@ -122,6 +122,110 @@ def _send_report(secret):
     threading.Thread(target=post, daemon=True).start()
 
 
+_UD_KEY = re.compile(r"[a-z*][a-z0-9_.*-]*")
+_UD_ITEM = re.compile(r"""-?(?:[0-9]{1,12}\.[0-9]{1,3}|[0-9]{1,15})|"(?:[^"\\\t]|\\["\\])*"|[A-Za-z*][!#$%&'*+.^_\x60|~0-9A-Za-z:/-]*|:[A-Za-z0-9+/]*={0,2}:|\?[01]|@-?[0-9]{1,15}|%"(?:[^"%\t]|%[0-7][0-9a-f])*\"""")
+
+
+def _usage_dict(s):
+    # The site's Content-Usage as an RFC 9651 Dictionary: a list of (key, list?, params, preference, text), a repeated key
+    # taking its last value; None when it doesn't parse. (Display Strings with percent-escapes above 7F count as not parsing.)
+    if not isinstance(s, str) or len(s) > 4096 or re.search(r"[^\t -~]", s):
+        return None
+    s = s.strip(" ")
+    out, i = [], 0
+    def at(rx):
+        nonlocal i
+        m = rx.match(s, i)
+        if not m:
+            return None
+        i = m.end()
+        return m.group(0)
+    def params():
+        nonlocal i
+        while i < len(s) and s[i] == ";":
+            i += 1
+            while i < len(s) and s[i] == " ":
+                i += 1
+            if at(_UD_KEY) is None:
+                return False
+            if i < len(s) and s[i] == "=":
+                i += 1
+                if at(_UD_ITEM) is None:
+                    return False
+        return True
+    if not s:
+        return out
+    while True:
+        start = i
+        k = at(_UD_KEY)
+        if k is None:
+            return None
+        is_list, item, p_at = False, None, i
+        if i < len(s) and s[i] == "=":
+            i += 1
+            if i < len(s) and s[i] == "(":
+                is_list = True
+                i += 1
+                while True:
+                    while i < len(s) and s[i] == " ":
+                        i += 1
+                    if i < len(s) and s[i] == ")":
+                        i += 1
+                        break
+                    if at(_UD_ITEM) is None or not params():
+                        return None
+                    if i >= len(s) or s[i] not in " )":
+                        return None
+            else:
+                item = at(_UD_ITEM)
+                if item is None:
+                    return None
+            p_at = i
+        if not params():
+            return None
+        m = (k, is_list, "" if is_list else s[p_at:i], item if item in ("y", "n") else None, s[start:i])
+        for n, x in enumerate(out):
+            if x[0] == k:
+                out[n] = m
+                break
+        else:
+            out.append(m)
+        while i < len(s) and s[i] in " \t":
+            i += 1
+        if i >= len(s):
+            return out
+        if s[i] != ",":
+            return None
+        i += 1
+        while i < len(s) and s[i] in " \t":
+            i += 1
+        if i >= len(s):
+            return None
+
+
+def _merge_usage(own, ours):
+    # The site's own Content-Usage combined with ours, as IETF aipref combines preferences (vocab 5.1) and as the gateway
+    # does (src/aisignals.ts mergeContentUsage): n in either is n, else y in either is y; a repeated key takes its last
+    # value; only the Tokens y and n count; a value that doesn't parse states nothing (ours is sent alone).
+    if not own or not own.strip():
+        return ours
+    site = _usage_dict(own)
+    if site is None:
+        return ours
+    mine = dict(p.strip().split("=") for p in ours.split(","))
+    cats = ("train-ai", "ai-use", "search")
+    seen = {m[0]: m for m in site}
+    def result(k):
+        a, b = (seen[k][3] if k in seen else None), mine.get(k)
+        return "n" if "n" in (a, b) else "y" if "y" in (a, b) else None
+    out = []
+    for m in site:
+        r = result(m[0]) if m[0] in cats else None
+        out.append(m[0] + "=" + r + m[2] if r else m[4])
+    out += [c + "=" + result(c) for c in cats if c not in seen and result(c)]
+    return ", ".join(out)
+
+
 def _sign(resp, q, page=True):
     # What the terms say, in headers crawlers already read: Link rel="ai-terms" (on the 402 and on pages served to
     # AI crawlers) and the IETF aipref Content-Usage, e.g. "train-ai=n" (on pages only: it describes the content).
@@ -134,21 +238,8 @@ def _sign(resp, q, page=True):
         if not re.search(r'rel="?ai-terms', old):
             resp["link"] = old + ", " + link if old else link
     if page and isinstance(cu, str) and re.match(r'^[a-z-]+=[yn](, [a-z-]+=[yn]){0,5}\Z', cu):
-        # Combined with the site's own, as IETF aipref combines preferences: n in either is n; the site's other
-        # members are kept, and categories it doesn't state are added from ours.
-        mine = dict(p.split("=") for p in cu.split(", "))
-        out = []
-        for p in (resp.get("content-usage", "") or "").split(","):
-            t = p.strip()
-            if not t:
-                continue
-            k = re.split(r"[=;]", t)[0]
-            if k in mine:
-                out.append(k + "=n" if mine.pop(k) == "n" else t)
-            else:
-                out.append(t)
-        out += [k + "=" + v for k, v in mine.items()]
-        resp["content-usage"] = ", ".join(out)
+        # Combined with the site's own as IETF aipref combines preferences (see _merge_usage).
+        resp["content-usage"] = _merge_usage(resp.get("content-usage", ""), cu)
     return resp
 
 

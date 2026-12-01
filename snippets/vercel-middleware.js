@@ -132,18 +132,65 @@ function aipaygenSignals() {
   if (q && typeof q.content_usage === "string" && /^[a-z-]+=[yn](, [a-z-]+=[yn]){0,5}$/.test(q.content_usage)) h["content-usage"] = q.content_usage;
   return h;
 }
-// The site's own Content-Usage combined with ours as IETF aipref combines preferences: for each category, n in either
-// is n. The site's other members are kept as they are; categories it doesn't state are added from ours.
-function aipaygenMergeUsage(own, ours) {
-  if (!own) return ours;
-  const mine = {}, out = [];
-  for (const p of ours.split(",")) { const kv = p.trim().split("="); mine[kv[0]] = kv[1]; }
-  for (const p of String(own).split(",")) {
-    const t = p.trim(), k = t.split(/[=;]/)[0];
-    if (!t) continue;
-    if (k in mine) { out.push(mine[k] === "n" ? k + "=n" : t); delete mine[k]; } else out.push(t);
+// The site's own Content-Usage combined with ours as IETF aipref combines preferences (vocab 5.1): for each category,
+// n in either is n, else y in either is y. Same rules as the gateway's mergeContentUsage (src/aisignals.ts): the site's
+// value is read as an RFC 9651 Dictionary, a repeated key takes its last value, only the Tokens y and n count, and a
+// value that doesn't parse states nothing (ours is sent alone). The site's other members are kept once each.
+// (Display Strings with percent-escapes above 7F aren't recognised: such a value counts as not parsing.)
+function aipaygenUsageDict(s) {
+  if (typeof s !== "string" || s.length > 4096 || /[^\t -~]/.test(s)) return null;
+  s = s.replace(/^ +| +$/g, "");
+  const ITEM_RE = /-?(?:[0-9]{1,12}\.[0-9]{1,3}|[0-9]{1,15})|"(?:[^"\\\t]|\\["\\])*"|[A-Za-z*][!#$%&'*+.^_\x60|~0-9A-Za-z:\/-]*|:[A-Za-z0-9+\/]*={0,2}:|\?[01]|@-?[0-9]{1,15}|%"(?:[^"%\t]|%[0-7][0-9a-f])*"/y;
+  const KEY = /[a-z*][a-z0-9_.*-]*/y, out = [];
+  let i = 0;
+  const at = (re) => { re.lastIndex = i; const r = re.exec(s); if (!r) return null; i = re.lastIndex; return r[0]; };
+  const ws = () => { while (s[i] === " " || s[i] === "\t") i++; };
+  const params = () => {
+    while (s[i] === ";") {
+      i++; while (s[i] === " ") i++;
+      if (at(KEY) === null) return false;
+      if (s[i] === "=") { i++; if (at(ITEM_RE) === null) return false; }
+    }
+    return true;
+  };
+  if (!s) return out;
+  for (;;) {
+    const start = i, k = at(KEY);
+    if (k === null) return null;
+    let list = false, item = null, pAt = i;
+    if (s[i] === "=") {
+      i++;
+      if (s[i] === "(") {
+        list = true; i++;
+        for (;;) {
+          while (s[i] === " ") i++;
+          if (s[i] === ")") { i++; break; }
+          if (at(ITEM_RE) === null || !params()) return null;
+          if (s[i] !== " " && s[i] !== ")") return null;
+        }
+      } else { item = at(ITEM_RE); if (item === null) return null; }
+      pAt = i;
+    }
+    if (!params()) return null;
+    const m = { k, list, raw: s.slice(start, i), params: list ? "" : s.slice(pAt, i), pref: item === "y" || item === "n" ? item : null };
+    const at0 = out.findIndex((x) => x.k === k);
+    if (at0 >= 0) out[at0] = m; else out.push(m);
+    ws();
+    if (i >= s.length) return out;
+    if (s[i] !== ",") return null;
+    i++; ws();
+    if (i >= s.length) return null;
   }
-  for (const k in mine) out.push(k + "=" + mine[k]);
+}
+function aipaygenMergeUsage(own, ours) {
+  if (!own || !String(own).trim()) return ours;
+  const site = aipaygenUsageDict(String(own));
+  if (!site) return ours;
+  const mine = {}, out = [], cats = ["train-ai", "ai-use", "search"];
+  for (const p of ours.split(",")) { const kv = p.trim().split("="); mine[kv[0]] = kv[1]; }
+  const result = (k) => { const a = (site.find((x) => x.k === k) || {}).pref, b = mine[k]; return a === "n" || b === "n" ? "n" : a === "y" || b === "y" ? "y" : null; };
+  for (const m of site) { const r = cats.includes(m.k) ? result(m.k) : null; out.push(r ? m.k + "=" + r + m.params : m.raw); }
+  for (const c of cats) if (!site.some((x) => x.k === c) && result(c)) out.push(c + "=" + result(c));
   return out.join(", ");
 }
 // The page as served, with those headers added (a Link the site already sends is kept, ours appended).
